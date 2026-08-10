@@ -199,7 +199,7 @@ class Sortuvalnyk:
         c["table"] = _canon_table(c.get("table", ""))  # LLM інколи дає однину
         # Бізнес-правило (Ірина, 2026-07): у «Шаблони» потрапляє ЛИШЕ верифіковане
         # з впевненістю 1.0. Будь-яка невпевненість → «Прецеденти» (безпечніший
-        # дефолт: реальний документ, лягає під PII-гейт). Шаблон = ручне рішення.
+        # дефолт: реальний документ клієнта). Шаблон = ручне рішення.
         if c["table"] == "Шаблони" and float(c.get("confidence", 0) or 0) < 1.0:
             c["table"] = "Прецеденти"
             c.setdefault("reasons", []).append(
@@ -220,7 +220,6 @@ class Sortuvalnyk:
                                   drive_link=drive_link, proposed_by=proposed_by,
                                   details=c["fields"], note=note)
         # Впевнені чернетки одразу в каталог; невпевнені — на ручне схвалення.
-        # PII-гейт зберігається (Прецеденти лягають pending-PII усередині promote).
         c["auto_promoted"] = None
         if c.get("confidence", 0) >= AUTOPROMOTE_CONF:
             try:
@@ -468,14 +467,37 @@ def _summarise(text):
     return pick[:300].strip()
 
 
+_CRUMB_RE = re.compile(r"^\s*(Папка\s*\(контекст[^)]*\)\s*:|\[Папка[^\]]*\])\s*", re.I)
+
+
 def _title(text):
-    s = _clean(text)
+    """Назва з сирого тексту — остання лінія обіцянки, коли LLM недоступний.
+
+    Історія (виправлено 2026-08-10): раніше тут бралося перше «нормальне»
+    речення і різалося на 70-му знаку з «…». Через це в каталог потрапили
+    сотні назв-обрізків на пів-слова і сирих абзаців документа. Тепер ріжемо
+    по межі слова і без «…»: коротка недоказана назва краща за обрізок.
+    """
+    s = _CRUMB_RE.sub("", _clean(text))
+    # після мітки лишається сам шлях («VK/IP/Memos - final drafts. ДОГОВІР…») —
+    # він теж не назва, тому відрізаємо голову-шлях до кінця речення
+    head, sep, rest = s.partition(". ")
+    if sep and "/" in head and len(head) < 90:
+        s = rest
     # не беремо ALL-CAPS бланк як назву — шукаємо перше «нормальне» речення
     for part in re.split(r"(?<=[.!?])\s", s):
         if len(part) >= 12 and not _is_shouty(part):
             s = part
             break
-    return s[:70] + ("…" if len(s) > 70 else "")
+    s = s.strip(" \"'«»—-–·.")
+    if len(s) > 70:
+        s = s[:70].rsplit(" ", 1)[0] or s[:70]
+    s = s.strip()
+    # весь документ — ALL-CAPS шапка: віддаємо в реченнєвому регістрі, бо
+    # каталог з криком у назвах не читається
+    if s and _is_shouty(s):
+        s = s[0].upper() + s[1:].lower()
+    return s
 
 
 def _question(text):

@@ -46,7 +46,6 @@ WIDTHS = {
 # фірмові тони (bg + text) для статус/оцінка
 STATUS_COLORS = {
     "active": (bp.LIME_BG, bp.LIME_TEXT),
-    "pending-PII": (bp.AMBER_BG, bp.AMBER_TEXT),
     "needs-review": (bp.PINK_BG, bp.PINK_TEXT),
     "archived": (bp.WARM, bp.TEXT_SEC),
 }
@@ -70,17 +69,19 @@ def _header_req(sid, ncols):
         "fields": "userEnteredFormat(backgroundColor,verticalAlignment,wrapStrategy,padding,textFormat)"}}
 
 
-def _clear_below(sid, nrows, ncols):
+def _clear_below(sid, nrows, ncols, grid=1000):
     """Прибрати будь-яке форматування нижче даних (білий фон, без бордюрів)."""
+    if max(nrows, 1) >= grid:
+        return []
     reqs = [{"repeatCell": {
-        "range": {"sheetId": sid, "startRowIndex": max(nrows, 1), "endRowIndex": 1000,
+        "range": {"sheetId": sid, "startRowIndex": max(nrows, 1), "endRowIndex": grid,
                   "startColumnIndex": 0, "endColumnIndex": ncols + 2},
         "cell": {"userEnteredFormat": {
             "backgroundColor": bp.rgb("#FFFFFF"),
             "textFormat": {"fontFamily": "Inter", "foregroundColor": bp.TEXT}}},
         "fields": "userEnteredFormat(backgroundColor,textFormat)"}},
         {"updateBorders": {
-            "range": {"sheetId": sid, "startRowIndex": max(nrows, 1), "endRowIndex": 1000,
+            "range": {"sheetId": sid, "startRowIndex": max(nrows, 1), "endRowIndex": grid,
                       "startColumnIndex": 0, "endColumnIndex": ncols + 2},
             "top": {"style": "NONE"}, "bottom": {"style": "NONE"},
             "left": {"style": "NONE"}, "right": {"style": "NONE"},
@@ -96,7 +97,7 @@ def _style_reference(ws, cols, widths=None, freeze_col=False):
     nrows = sum(1 for r in vals[1:] if any(c.strip() for c in r)) + 1
     reqs = [_header_req(sid, ncols), bp.data_rows_req(sid, 1, max(nrows, 2), ncols),
             bp.border_req(sid, 0, nrows, ncols)]
-    reqs += _clear_below(sid, nrows, ncols)
+    reqs += _clear_below(sid, nrows, ncols, grid=ws.row_count)
     for idx, c in enumerate(cols):
         reqs.append({"updateDimensionProperties": {
             "range": {"sheetId": sid, "dimension": "COLUMNS",
@@ -109,9 +110,9 @@ def _style_reference(ws, cols, widths=None, freeze_col=False):
     return reqs, [c for c in cols]
 
 
-def _cf_rule(sid, ci, value, bg, fg):
+def _cf_rule(sid, ci, value, bg, fg, grid=1000):
     return {"addConditionalFormatRule": {"index": 0, "rule": {
-        "ranges": [{"sheetId": sid, "startRowIndex": 1, "endRowIndex": 1000,
+        "ranges": [{"sheetId": sid, "startRowIndex": 1, "endRowIndex": grid,
                     "startColumnIndex": ci, "endColumnIndex": ci + 1}],
         "booleanRule": {
             "condition": {"type": "TEXT_EQ", "values": [{"userEnteredValue": value}]},
@@ -140,6 +141,7 @@ def main():
         cols = spec["columns"]
         vals = ws.get_all_values()
         sid = ws.id
+        grid = ws.row_count
         nrows = sum(1 for r in vals[1:] if r and r[0].strip()) + 1
         reqs = []
 
@@ -152,7 +154,7 @@ def main():
         #     (важливо після міграції — колонки зсунулись, формат був позиційний)
         reqs.append(_header_req(sid, len(cols)))
         reqs.append(bp.data_rows_req(sid, 1, max(nrows, 2), len(cols)))
-        reqs += _clear_below(sid, nrows, len(cols))
+        reqs += _clear_below(sid, nrows, len(cols), grid=grid)
 
         # 1) ширини + ховання службових (глобальні + пер-вкладкові)
         hide = HIDDEN_COLUMNS | EXTRA_HIDDEN.get(name, set())
@@ -168,11 +170,11 @@ def main():
         if "Статус" in cols:
             ci = cols.index("Статус")
             for v, (bg, fg) in STATUS_COLORS.items():
-                reqs.append(_cf_rule(sid, ci, v, bg, fg))
+                reqs.append(_cf_rule(sid, ci, v, bg, fg, grid=grid))
         if "Оцінка" in cols:
             ci = cols.index("Оцінка")
             for v, (bg, fg) in RATING_COLORS.items():
-                reqs.append(_cf_rule(sid, ci, v, bg, fg))
+                reqs.append(_cf_rule(sid, ci, v, bg, fg, grid=grid))
 
         # 3) чекбокси ТІЛЬКИ на рядках з даними (інакше порожні рядки рябіють FALSE)
         cb_value_updates = []
@@ -180,7 +182,7 @@ def main():
             if c in CHECKBOX_COLUMNS:
                 # прибрати будь-яку валідацію з усієї колонки…
                 reqs.append({"setDataValidation": {
-                    "range": {"sheetId": sid, "startRowIndex": 1, "endRowIndex": 1000,
+                    "range": {"sheetId": sid, "startRowIndex": 1, "endRowIndex": grid,
                               "startColumnIndex": idx, "endColumnIndex": idx + 1}}})
                 # …і повернути BOOLEAN лише там, де є дані
                 if nrows > 1:
@@ -200,8 +202,8 @@ def main():
         reqs.append(bp.border_req(sid, 0, nrows, len(cols)))
 
         # очистити все нижче даних (FALSE-буфер, артефакти валідації)
-        if nrows < 999:
-            ws.batch_clear([f"A{nrows + 1}:Z1000"])
+        if nrows < grid - 1:
+            ws.batch_clear([f"A{nrows + 1}:Z{grid}"])
 
         kb.ss.batch_update({"requests": reqs})
 
@@ -258,7 +260,7 @@ def main():
     for i in range(cnt - 1, -1, -1):
         in_reqs.append({"deleteConditionalFormatRule": {"sheetId": sid_in, "index": i}})
     in_reqs.append({"addConditionalFormatRule": {"index": 0, "rule": {
-        "ranges": [{"sheetId": sid_in, "startRowIndex": 1, "endRowIndex": 1000,
+        "ranges": [{"sheetId": sid_in, "startRowIndex": 1, "endRowIndex": inbox_ws.row_count,
                     "startColumnIndex": 0, "endColumnIndex": len(INBOX_COLUMNS)}],
         "booleanRule": {
             "condition": {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue":

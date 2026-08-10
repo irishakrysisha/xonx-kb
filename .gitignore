@@ -8,3 +8,9 @@ __pycache__/
 # virtualenvs
 .venv/
 bot/.venv/
+inbox_ckpt.json
+manual_ckpt.json
+rename_ckpt.json
+promote_pending_ckpt.json
+vk_dissolve_ckpt.json
+manual_remaining.json

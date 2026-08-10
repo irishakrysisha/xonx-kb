@@ -205,12 +205,11 @@ class KB:
                 return i, dict(zip(INBOX_COLUMNS, r + [""] * (len(INBOX_COLUMNS) - len(r))))
         raise KBError(f"{temp_id} not in Inbox")
 
-    def promote(self, temp_id, reviewer, status="active", pii_ok=False, relocate=True):
+    def promote(self, temp_id, reviewer, status="active", relocate=True):
         """Approve an Inbox draft into its target table with a real ID.
 
-        Двошвидкісний PII-флоу: Прецеденти (реальні документи) лягають як
-        'pending-PII' — поки людина не підтвердить анонімізацію (pii_ok=True
-        або згодом clear_pii()). Решта типів — одразу 'active'.
+        Усі полиці лягають одразу 'active'. (До 2026-08-10 Прецеденти йшли через
+        PII-гейт як 'pending-PII'; критерій анонімізації скасовано.)
 
         relocate=False — НЕ перейменовувати/переміщувати файл на Drive (картка
         лінкує на файл там, де він лежить). Для інжесту вже впорядкованих папок
@@ -220,8 +219,6 @@ class KB:
         if draft.get("Result_ID", "").strip():
             raise KBError(f"{temp_id} already promoted as {draft['Result_ID']}")
         table = draft["Цільова полиця"]
-        if table == "Прецеденти" and status == "active" and not pii_ok:
-            status = "pending-PII"
         fields = json.loads(draft["Деталі_JSON"]) if draft["Деталі_JSON"] else {}
         # merge top-level Inbox columns over the JSON payload
         for c in (NAME_COL, "Категорія", SUMMARY_COL, RELATED_COL):
@@ -294,7 +291,7 @@ class KB:
     # значення в колонці «Статус ревʼю», які означають «ОК, у каталог»
     _APPROVE_WORDS = {"approved", "ok", "ок", "так", "yes", "✓", "✔", "+"}
 
-    def promote_approved(self, reviewer_default="review", pii_ok=False):
+    def promote_approved(self, reviewer_default="review"):
         """Перенести в каталог усі чернетки Inbox, позначені як ОК.
 
         Людина у вкладці Inbox ставить «Статус ревʼю» = approved (або «ок»);
@@ -316,7 +313,7 @@ class KB:
                 continue
             reviewer = (r[rvi] if len(r) > rvi else "").strip() or reviewer_default
             try:
-                out.append((r[ti], self.promote(r[ti], reviewer=reviewer, pii_ok=pii_ok)))
+                out.append((r[ti], self.promote(r[ti], reviewer=reviewer)))
             except KBError as e:
                 out.append((r[ti], f"ERROR: {e}"))
         return out
@@ -378,6 +375,8 @@ class KB:
                     safe(rec.get("Тип документа")), safe(rec.get("Право")), leaf]
         if table == "Рісьорчі":
             return ["Рісьорчі", safe(rec.get("Сфера")), safe(rec.get("Право"))]
+        if table == "Внутрішні тренінги":
+            return ["Внутрішні тренінги", safe(rec.get("Напрям")), safe(rec.get("Формат"))]
         return None  # Провайдери мають власну «Папку на Drive», не чіпаємо
 
     def relocate_file(self, rec_id, file_id=None):
@@ -429,13 +428,6 @@ class KB:
         cur = [x.strip() for x in rec.get(RELATED_COL, "").split(",") if x.strip()]
         cur = [x for x in cur if x != other_id]
         self.ws(table).update_cell(row_i, header.index(RELATED_COL) + 1, ", ".join(cur))
-
-    def clear_pii(self, rec_id):
-        """Підтвердити, що PII прибрано: pending-PII → active."""
-        _, _, _, rec = self._locate(rec_id)
-        if rec.get(STATUS_COL) != "pending-PII":
-            raise KBError(f"{rec_id} is not pending-PII (status={rec.get(STATUS_COL)!r})")
-        return self.update(rec_id, {STATUS_COL: "active"})
 
     def _inbox_set(self, row_i, updates):
         ws = self.ws(INBOX)
