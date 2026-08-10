@@ -15,3 +15,7 @@ promote_pending_ckpt.json
 vk_dissolve_ckpt.json
 manual_remaining.json
 move_ckpt.json
+dedup_backup.json
+dedup_plan.json
+dedup_meta.json
+rename_all.json
