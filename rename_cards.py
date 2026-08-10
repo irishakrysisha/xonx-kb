@@ -28,6 +28,7 @@
           · --only-ids PRE-0001,PRE-0002 · --model
 """
 import argparse
+import collections
 import json
 import os
 import re
@@ -48,6 +49,7 @@ CKPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rename_ckpt.jso
 MAX_NAME = 70          # цільова довжина нової назви
 LONG_NAME = 90         # понад це — вже не назва, а абзац документа
 TEXT_CHARS = 12000        # скільки тексту документа даємо моделі
+BATCH = 250               # порція: після кожної пишемо в шит і чекпойнт
 CRUMB_RE = re.compile(r"^\s*(Папка\s*\(контекст[^)]*\)\s*:|\[Папка[^\]]*\])\s*", re.I)
 
 
@@ -177,7 +179,7 @@ def file_text(file_id):
 
 SYS = """Ти перейменовуєш картки юридичної бази знань X-ON-X. Тобі дають текст
 документа і поточну (зламану) назву картки. Поверни СТРОГО один JSON-обʼєкт:
-{"name": "...", "parties": "...", "subject": "..."}
+{"name": "...", "parties": "...", "subject": "...", "kind": "..."}
 
 КОНВЕНЦІЯ НАЗВИ — «тип → предмет», БЕЗ сторін:
 • Починай з ТИПУ документа: «Договір послуг», «Ліцензійний договір», «NDA»,
@@ -196,7 +198,16 @@ SYS = """Ти перейменовуєш картки юридичної баз�
   дод. угода, протокол, опціонна угода) і без номера чи періоду його не
   відрізнити від сусідніх — додай номер або період: «Акт №14 до SOW2 —
   послуги з підтримки ПЗ», «Специфікація №03/2022 — розробка боту доставки».
-  Це єдиний випадок, коли цифри в назві доречні.
+• ВИНЯТОК про сторону: якщо це ПІДПИСАНИЙ одноразовий екземпляр із масової
+  серії (наприклад одна з сотень опціонних угод із конкретним працівником) і
+  сторона — ЄДИНА ознака, якою він відрізняється від сусідніх, додай прізвище
+  або назву сторони в хвіст через тире: «ESOP — опціонна угода
+  (non-qualifying) — Мандрик». Для версій того самого документа замість
+  сторони став редакцію: «ESOP — правила плану опціонів (ред. 15.04.2022)».
+  Це НЕ стосується шаблонів і типових документів — там сторін бути не має.
+
+Також поверни "kind": "instance" якщо це підписаний одноразовий екземпляр із
+серії, "version" якщо це редакція документа, інакше "generic".
 • Довжина до 70 знаків. Не обрізай на пів-слова і не став «…».
 • Мова: українська. Терміни-абревіатури лишай як є (NDA, SPA, SHA, DPA, MSA,
   SOW, ESOP, SAFE, EULA, KYC, POA). Якщо документ — англомовна стандартна
@@ -212,24 +223,26 @@ SYS = """Ти перейменовуєш картки юридичної баз�
 але все одно дай назву за конвенцією, не копію сміття."""
 
 
-def make_llm(model):
+def make_llm(model, system=None):
     key = os.environ.get("ANTHROPIC_API_KEY")
     if not key:
         sys.exit("нема ANTHROPIC_API_KEY (візьми з ../anonymizer-bot/.env)")
     import anthropic
     client = anthropic.Anthropic(api_key=key)
+    sys_prompt = system or SYS      # інші інструменти передають свій
 
-    def run(cur_name, drive_name, shelf, fields, text):
+    def run(cur_name, drive_name, shelf, fields, text, note=""):
         ctx = (f"Полиця: {shelf}\n"
                f"Поточна назва картки: {cur_name!r}\n"
                f"Назва файлу на Drive: {drive_name!r}\n"
-               f"Поля картки: {json.dumps(fields, ensure_ascii=False)}\n\n"
-               f"--- текст документа ---\n{text[:TEXT_CHARS]}")
+               f"Поля картки: {json.dumps(fields, ensure_ascii=False)}\n"
+               + (f"\n{note}\n" if note else "")
+               + f"\n--- текст документа ---\n{text[:TEXT_CHARS]}")
         last = None
         for attempt in range(5):
             try:
                 msg = client.messages.create(
-                    model=model, max_tokens=400, system=SYS,
+                    model=model, max_tokens=400, system=sys_prompt,
                     messages=[{"role": "user", "content": ctx}])
                 raw = msg.content[0].text.strip()
                 m = re.search(r"\{.*\}", raw, re.S)
@@ -300,6 +313,8 @@ def main():
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--only-ids", default="")
+    ap.add_argument("--fix-dups", action="store_true",
+                    help="перейменувати картки, чиї назви повторюються на полиці")
     ap.add_argument("--workers", type=int, default=6,
                     help="паралельних воркерів (Drive + LLM); 6 — безпечно щодо лімітів")
     ap.add_argument("--model", default=os.environ.get("KB_LLM_MODEL", "claude-sonnet-4-6"))
@@ -333,6 +348,17 @@ def main():
         facets = [c for c in ("Категорія", "Тип документа", "Право", "Сфера",
                               "Форма", "Напрям", "Формат") if c in hdr]
 
+        # у режимі --fix-dups «зламане» = назва, що повторюється на полиці:
+        # однакові назви на десятках карток роблять полицю нечитною
+        dup_names = set()
+        if args.fix_dups:
+            counts = collections.Counter(
+                squash(row[ni]) for row in vals[1:]
+                if ni < len(row) and squash(row[ni]))
+            dup_names = {n for n, k in counts.items() if k > 1}
+            print(f"{shelf}: назв-двійників {len(dup_names)} на "
+                  f"{sum(counts[n] for n in dup_names)} картках")
+
         # 1) зібрати кандидатів (дешево, без сітки)
         cands = []
         for r, row in enumerate(vals[1:], start=2):
@@ -345,9 +371,11 @@ def main():
             grand["looked"] += 1
             if only and rid not in only:
                 continue
-            if not only and rid in ckpt["done"]:
+            if not only and not args.fix_dups and rid in ckpt["done"]:
                 continue
             bad = diagnose(name)
+            if args.fix_dups and name in dup_names:
+                bad = bad + ["двійник"]
             if not bad:
                 continue
             grand["broken"] += 1
@@ -367,66 +395,32 @@ def main():
             text, dname = file_text(c["fid"])
             if not text.strip() and not dname:
                 return c, None, "файл не прочитано"
-            out = llm(c["name"], dname, shelf, c["fields"], text)
+            note = ""
+            if "двійник" in c["bad"]:
+                note = (f"УВАГА: назва {c['name']!r} вже стоїть на кількох картках цієї "
+                        "полиці. Дай НОВУ назву з розрізняльною ознакою за правилами "
+                        "винятків (сторона в хвості для підписаного екземпляра, "
+                        "редакція для версії, номер для серійного документа). "
+                        "Не повертай ту саму назву.")
+            out = llm(c["name"], dname, shelf, c["fields"], text, note=note)
             if not out or not squash(out.get("name")):
                 return c, None, "LLM без назви"
             return c, out, None
 
-        results = []
-        if cands:
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=args.workers) as ex:
-                for i, res in enumerate(ex.map(work, cands), start=1):
-                    results.append(res)
-                    if i % 50 == 0:
-                        print(f"    {shelf}: опрацьовано {i}/{len(cands)}")
+        def flush(updates):
+            """Записати порцію і зафіксувати чекпойнт.
 
-        # 3) скласти правки
-        updates, shown = [], 0
-        for c, out, err in results:
-            if err:
-                grand["noread" if "файл" in err else "failed"] += 1
-                ckpt["skipped"][c["id"]] = err
-                continue
-            new_name = clean_name(out["name"])
-            if diagnose(new_name):
-                grand["failed"] += 1
-                ckpt["skipped"][c["id"]] = f"нова назва теж погана: {new_name!r}"
-                continue
-
-            # «Опис»: сторони переїжджають сюди, бо з назви ми їх забрали
-            new_opys = None
-            if oi is not None:
-                base = c["opys"]
-                if not base or diagnose(base) or len(base) < 40:
-                    base = squash(out.get("subject")) or base
-                parties = squash(out.get("parties"))
-                if parties and parties.lower() not in base.lower():
-                    base = (base.rstrip(". ") + ". " if base else "") + f"Сторони: {parties}."
-                if base and base != c["opys"]:
-                    new_opys = base[:900]
-
-            updates.append({"range": f"'{shelf}'!{a1(c['row'], ni + 1)}",
-                            "values": [[new_name]]})
-            if new_opys:
-                updates.append({"range": f"'{shelf}'!{a1(c['row'], oi + 1)}",
-                                "values": [[new_opys]]})
-            ckpt["done"][c["id"]] = {"old": c["name"], "new": new_name, "shelf": shelf}
-            grand["renamed"] += 1
-            if shown < 25:
-                print(f"  [{c['id']}] {', '.join(c['bad'])}\n      було: {c['name'][:78]}"
-                      f"\n      стало: {new_name}")
-                if new_opys:
-                    print(f"      опис: {new_opys[:110]}")
-                shown += 1
-
-        print(f"{shelf}: {len(cands)} кандидатів, {len(updates)} cell-updates")
-        if apply and updates:
+            Пишемо ПОРЦІЯМИ, а не в кінці полиці: прогін по прецедентах іде
+            близько години, і падіння на 55-й хвилині не має з'їдати всю роботу.
+            """
+            if not (apply and updates):
+                return
             for i in range(0, len(updates), 400):
                 chunk = updates[i:i + 400]
                 for attempt in range(6):
                     try:
-                        kb.ss.values_batch_update({"valueInputOption": "RAW", "data": chunk})
+                        kb.ss.values_batch_update({"valueInputOption": "RAW",
+                                                   "data": chunk})
                         break
                     except Exception as e:
                         if attempt == 5:
@@ -436,6 +430,64 @@ def main():
                 time.sleep(1)
             save_ckpt(ckpt)
 
+        shown, written = 0, 0
+        for start in range(0, len(cands), BATCH):
+            slice_ = cands[start:start + BATCH]
+            results = []
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=args.workers) as ex:
+                for i, res in enumerate(ex.map(work, slice_), start=1):
+                    results.append(res)
+                    if i % 50 == 0:
+                        print(f"    {shelf}: опрацьовано {start + i}/{len(cands)}")
+
+            updates = []
+            for c, out, err in results:
+                if err:
+                    grand["noread" if "файл" in err else "failed"] += 1
+                    ckpt["skipped"][c["id"]] = err
+                    continue
+                new_name = clean_name(out["name"])
+                if "двійник" in c["bad"] and new_name == c["name"]:
+                    grand["failed"] += 1
+                    ckpt["skipped"][c["id"]] = "LLM повернув ту саму назву"
+                    continue
+                if diagnose(new_name):
+                    grand["failed"] += 1
+                    ckpt["skipped"][c["id"]] = f"нова назва теж погана: {new_name!r}"
+                    continue
+
+                # «Опис»: сторони переїжджають сюди, бо з назви ми їх забрали
+                new_opys = None
+                if oi is not None:
+                    base = c["opys"]
+                    if not base or diagnose(base) or len(base) < 40:
+                        base = squash(out.get("subject")) or base
+                    parties = squash(out.get("parties"))
+                    if parties and parties.lower() not in base.lower():
+                        base = (base.rstrip(". ") + ". " if base else "") + f"Сторони: {parties}."
+                    if base and base != c["opys"]:
+                        new_opys = base[:900]
+
+                updates.append({"range": f"'{shelf}'!{a1(c['row'], ni + 1)}",
+                                "values": [[new_name]]})
+                if new_opys:
+                    updates.append({"range": f"'{shelf}'!{a1(c['row'], oi + 1)}",
+                                    "values": [[new_opys]]})
+                ckpt["done"][c["id"]] = {"old": c["name"], "new": new_name, "shelf": shelf}
+                grand["renamed"] += 1
+                if shown < 25:
+                    print(f"  [{c['id']}] {', '.join(c['bad'])}\n      було: {c['name'][:78]}"
+                          f"\n      стало: {new_name}")
+                    if new_opys:
+                        print(f"      опис: {new_opys[:110]}")
+                    shown += 1
+
+            flush(updates)
+            written += len(updates)
+            print(f"{shelf}: порція {start // BATCH + 1} — {len(updates)} cell-updates")
+
+        print(f"{shelf}: {len(cands)} кандидатів, {written} cell-updates усього")
     print(f"\nпереглянуто {grand['looked']} · зламаних {grand['broken']} · "
           f"перейменовано {grand['renamed']} · файл не прочитано {grand['noread']} · "
           f"невдач {grand['failed']}")
