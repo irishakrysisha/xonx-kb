@@ -21,6 +21,10 @@ from .drive import DriveInbox
 
 logging.basicConfig(format="%(asctime)s %(name)s %(levelname)s %(message)s",
                     level=logging.INFO)
+# httpx на INFO пише URL кожного запиту, а в URL Bot API лежить токен бота:
+# він опинявся в логах Railway (аудит 27.10.2026).
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 log = logging.getLogger("kb_bot")
 
 MAX_FILE_BYTES = 20 * 1024 * 1024  # Telegram Bot API download ceiling
