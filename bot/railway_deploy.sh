@@ -8,7 +8,7 @@ set -e
 RAILWAY=~/.npm-global/bin/railway
 SERVICE=xonx-kb-bot
 
-$RAILWAY link --project xonx-sales-bot
+$RAILWAY link --project xonx-bots
 $RAILWAY add --service "$SERVICE" || true   # no-op if it already exists
 $RAILWAY service "$SERVICE"
 $RAILWAY variables --set "ALLOWED_USERNAMES=irynaoliinykk" \
